@@ -1,6 +1,6 @@
 module github.com/kN6jq/nuclei-sdk
 
-go 1.26.3
+go 1.25.0
 
 require (
 	github.com/projectdiscovery/interactsh v1.3.1

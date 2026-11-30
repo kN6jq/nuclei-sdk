@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	stdhttp "net/http"
@@ -28,7 +29,7 @@ type ResponseData = http.ResponseData
 const defaultTimeout = 10 * time.Second
 
 // executeRequest sends an HTTP request and returns the response data.
-func executeRequest(client *stdhttp.Client, req *stdhttp.Request) (*ResponseData, error) {
+func executeRequest(client *stdhttp.Client, req *stdhttp.Request, maxResponseBytes int64) (*ResponseData, error) {
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
@@ -38,9 +39,15 @@ func executeRequest(client *stdhttp.Client, req *stdhttp.Request) (*ResponseData
 
 	defer resp.Body.Close()
 
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024)) // 2MB limit
+	if maxResponseBytes <= 0 {
+		maxResponseBytes = defaultMaxResponseBytes
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(bodyBytes)) > maxResponseBytes {
+		bodyBytes = bodyBytes[:maxResponseBytes]
 	}
 	body := string(bodyBytes)
 
@@ -166,8 +173,13 @@ func buildRawHTTPURL(baseURL, rawPath string) string {
 // executeRequestBlock executes all requests in a Request block against a target.
 // Returns the final result (matched or not) and any dynamic values extracted.
 func executeRequestBlock(req *Request, target string, vars map[string]string, ec *ExecutionContext) (*Result, error) {
-	// Build HTTP client with appropriate settings
-	client := buildHTTPClient(req)
+	if err := ec.checkContext(); err != nil {
+		return nil, err
+	}
+	client, err := ec.buildClient(req)
+	if err != nil {
+		return nil, err
+	}
 
 	// Check if this is a multi-raw-request block needing indexed responses
 	allResponses := make(map[int]*ResponseData)
@@ -192,7 +204,7 @@ func executeRequestBlock(req *Request, target string, vars map[string]string, ec
 		} else {
 			result.Request = formatRequest(lastReqMethod, lastReqURL, lastReqHeaders, lastReqBody)
 		}
-		result.Response = formatResponse(resp)
+		result.Response = truncateEvidence(formatResponse(resp), ec.Limits.MaxEvidenceBytes)
 		return result
 	}
 
@@ -207,6 +219,9 @@ func executeRequestBlock(req *Request, target string, vars map[string]string, ec
 	if len(req.Raw) > 0 {
 		// Raw request mode
 		for i, raw := range req.Raw {
+			if err := ec.checkContext(); err != nil {
+				return nil, err
+			}
 			// Inject dynamic values from previous extractors into vars
 			for k, v := range dynamicValues {
 				if len(v) > 0 {
@@ -235,11 +250,11 @@ func executeRequestBlock(req *Request, target string, vars map[string]string, ec
 			if timeoutOverride > 0 {
 				ctxTimeout = timeoutOverride
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
-			defer cancel()
+			ctx, cancel := ec.requestContext(ctxTimeout)
 
 			httpReq, err := stdhttp.NewRequestWithContext(ctx, method, reqURL, strings.NewReader(body))
 			if err != nil {
+				cancel()
 				continue
 			}
 			for k, v := range headers {
@@ -250,8 +265,12 @@ func executeRequestBlock(req *Request, target string, vars map[string]string, ec
 				lastDumpedReq = dumped
 			}
 
-			resp, err := executeRequest(client, httpReq)
+			resp, err := executeRequest(client, httpReq, ec.Limits.MaxResponseBytes)
+			cancel()
 			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrRequestLimitExceeded) {
+					return nil, err
+				}
 				allResponses[i+1] = &ResponseData{}
 				continue
 			}
@@ -269,6 +288,9 @@ func executeRequestBlock(req *Request, target string, vars map[string]string, ec
 	} else {
 		// Structured request mode
 		for i, path := range req.Path {
+			if err := ec.checkContext(); err != nil {
+				return nil, err
+			}
 			path = variables.Substitute(path, vars)
 
 			// Replace interactsh markers in path and track URLs
@@ -295,8 +317,7 @@ func executeRequestBlock(req *Request, target string, vars map[string]string, ec
 			lastReqHeaders = req.Headers
 			lastReqBody = body
 
-			ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
-			defer cancel()
+			ctx, cancel := ec.requestContext(defaultTimeout)
 
 			var bodyReader io.Reader
 			if body != "" {
@@ -304,6 +325,7 @@ func executeRequestBlock(req *Request, target string, vars map[string]string, ec
 			}
 			httpReq, err := stdhttp.NewRequestWithContext(ctx, method, reqURL, bodyReader)
 			if err != nil {
+				cancel()
 				continue
 			}
 			for k, v := range req.Headers {
@@ -314,8 +336,12 @@ func executeRequestBlock(req *Request, target string, vars map[string]string, ec
 				lastDumpedReq = dumped
 			}
 
-			resp, err := executeRequest(client, httpReq)
+			resp, err := executeRequest(client, httpReq, ec.Limits.MaxResponseBytes)
+			cancel()
 			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrRequestLimitExceeded) {
+					return nil, err
+				}
 				allResponses[i+1] = &ResponseData{}
 				continue
 			}
@@ -383,7 +409,7 @@ func executeRequestBlock(req *Request, target string, vars map[string]string, ec
 	} else {
 		result.Request = formatRequest(lastReqMethod, lastReqURL, lastReqHeaders, lastReqBody)
 	}
-	result.Response = formatResponse(currentResp)
+	result.Response = truncateEvidence(formatResponse(currentResp), ec.Limits.MaxEvidenceBytes)
 
 	return result, nil
 }
@@ -407,8 +433,10 @@ func replaceInteractshMarkers(input string, urls []string) (string, []string) {
 
 func buildHTTPClient(req *Request) *stdhttp.Client {
 	maxRedirects := 0
-	if req.MaxRedirects > 0 {
+	hostRedirects := false
+	if req != nil {
 		maxRedirects = req.MaxRedirects
+		hostRedirects = req.HostRedirects
 	}
 
 	client := &stdhttp.Client{
@@ -417,7 +445,7 @@ func buildHTTPClient(req *Request) *stdhttp.Client {
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
 		CheckRedirect: func(r *stdhttp.Request, via []*stdhttp.Request) error {
-			if !req.HostRedirects {
+			if !hostRedirects {
 				return stdhttp.ErrUseLastResponse
 			}
 			if maxRedirects > 0 && len(via) >= maxRedirects {
@@ -503,4 +531,11 @@ func formatResponse(resp *ResponseData) string {
 	sb.WriteString("\r\n\r\n")
 	sb.WriteString(resp.Body)
 	return sb.String()
+}
+
+func truncateEvidence(value string, maxBytes int64) string {
+	if maxBytes <= 0 || int64(len(value)) <= maxBytes {
+		return value
+	}
+	return value[:maxBytes]
 }

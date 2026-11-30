@@ -1,6 +1,8 @@
 package template
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode"
@@ -165,6 +167,9 @@ func (p *flowParser) readNumber() int {
 // evaluateFlow executes requests according to the flow tree.
 // AND: both must match. OR: either must match. Short-circuit evaluation.
 func evaluateFlow(node *flowNode, requests []*Request, target string, vars map[string]string, ec *ExecutionContext) (*Result, error) {
+	if err := ec.checkContext(); err != nil {
+		return nil, err
+	}
 	if node == nil {
 		return nil, nil
 	}
@@ -203,6 +208,9 @@ func evaluateFlow(node *flowNode, requests []*Request, target string, vars map[s
 
 	case "or":
 		left, err := evaluateFlow(node.left, requests, target, vars, ec)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrRequestLimitExceeded) {
+			return nil, err
+		}
 		if err == nil && left.Matched {
 			return left, nil
 		}

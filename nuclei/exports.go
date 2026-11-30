@@ -1,12 +1,12 @@
 package nuclei
 
 import (
-	tpl "github.com/kN6jq/nuclei-sdk/template"
+	"github.com/kN6jq/nuclei-sdk/dsl"
+	"github.com/kN6jq/nuclei-sdk/extractor"
 	"github.com/kN6jq/nuclei-sdk/interactsh"
 	"github.com/kN6jq/nuclei-sdk/matcher"
-	"github.com/kN6jq/nuclei-sdk/extractor"
+	tpl "github.com/kN6jq/nuclei-sdk/template"
 	"github.com/kN6jq/nuclei-sdk/variables"
-	"github.com/kN6jq/nuclei-sdk/dsl"
 )
 
 // Types re-exported from template package
@@ -17,7 +17,14 @@ type Classification = tpl.Classification
 type ResponseData = tpl.ResponseData
 type Request = tpl.Request
 type ExecuteOptions = tpl.ExecuteOptions
+type ExecutionLimits = tpl.ExecutionLimits
 type ValidationResult = tpl.ValidationResult
+
+var DefaultExecutionLimits = tpl.DefaultExecutionLimits
+
+var (
+	ErrRequestLimitExceeded = tpl.ErrRequestLimitExceeded
+)
 
 // Types re-exported from matcher package
 type Matcher = matcher.Matcher

@@ -53,9 +53,7 @@ func main() {
 	customClient.Jar = jar
 
 	// Execute with our custom client
-	// Note: The current SDK Execute method doesn't support custom clients yet,
-	// this is a placeholder showing how it would be used in the future.
-	result, err := tmpl.Execute(target)
+	result, err := tmpl.ExecuteWithClient(target, customClient)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error executing: %v\n", err)
 		os.Exit(1)

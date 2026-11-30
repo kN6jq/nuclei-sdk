@@ -91,15 +91,69 @@ http:
 Main entry point for parsing and executing templates.
 
 ```go
-tmpl, err := nuclei.Parse(data)           // Parse YAML into Template
-tmpl.Compile()                             // Prepare template (compile regex, etc)
-result, err := tmpl.Execute(url)           // Execute against target
-templates, err := nuclei.LoadFromDir(dir) // Load templates from directory
+tmpl, err := nuclei.Parse(data)                              // Parse YAML into Template
+err = tmpl.Compile()                                        // Prepare template (compile regex, etc)
+result, err := tmpl.Execute(url)                            // Execute against target
+result, err := tmpl.ExecuteContext(ctx, url)                // Execute with cancellation/deadline
+result, err := tmpl.ExecuteWithClient(url, client)          // Execute with *http.Client
+result, err := tmpl.ExecuteWithClientContext(ctx, url, client)
+result, err := tmpl.ExecuteWithOptions(url, options)        // Client, limits, and optional OOB client
+result, err := tmpl.ExecuteWithOptionsContext(ctx, url, options)
+templates, err := nuclei.LoadFromDir(dir)                   // Load templates from directory
+templates, err := nuclei.LoadFromFS(fsys, root)             // Load templates from fs.FS
 ```
+
+`Execute`, `ExecuteWithClient`, and `ExecuteWithOptions` remain available and use a background context. New code should use the context variants. Cancellation and deadline errors are returned to the caller; a nil context or a non-`*http.Client` value passed to `ExecuteWithClient` returns an error. A nil client uses the default template client.
+
+### Execution limits
+
+`ExecuteOptions.Limits` accepts an `ExecutionLimits` value. Nil limits use `DefaultExecutionLimits()`.
+
+```go
+limits := nuclei.DefaultExecutionLimits()
+limits.MaxResponseBytes = 1 << 20
+limits.MaxRequests = 8
+limits.MaxRedirects = 2
+limits.MaxEvidenceBytes = 64 << 10
+
+result, err := tmpl.ExecuteWithOptionsContext(ctx, targetURL, &nuclei.ExecuteOptions{
+    Client: sharedClient,
+    Limits: &limits,
+})
+```
+
+- `MaxResponseBytes` caps each response body before matching and extraction. The default is 2 MiB; excess bytes are discarded, not returned as an execution error.
+- `MaxRequests` caps transport-level requests across all request blocks and flow branches. Redirect requests count toward this limit. Exceeding it returns `nuclei.ErrRequestLimitExceeded`. Zero means no additional limit.
+- `MaxRedirects` caps redirects followed by the client. The template's `host-redirects` and `max-redirects` policy still applies to the default client. Zero means no SDK-added redirect limit.
+- `MaxEvidenceBytes` truncates `Result.Response` after matching and extraction. The default is 2 MiB. Matching and extraction continue to use the complete response allowed by `MaxResponseBytes`.
+
+The custom client is copied for each execution, so its transport, cookie jar, timeout, and redirect policy are retained without mutating the caller's client. The SDK adds request counting and redirect limits to that copy.
+
+### Out-of-band detection
+
+OOB support remains opt-in:
+
+```go
+oobClient, err := nuclei.NewInteractshClient(&nuclei.InteractshOptions{
+    ServerURL: "oast.example.com",
+})
+if err != nil {
+    return err
+}
+defer oobClient.Close()
+
+result, err := tmpl.ExecuteWithOptionsContext(ctx, targetURL, &nuclei.ExecuteOptions{
+    InteractshClient: oobClient,
+})
+```
+
+When `InteractshClient` is nil or uninitialized, the SDK does not initialize an OOB connection. Templates containing `{{interactsh-url}}` use the local `interactsh.placeholder` value.
 
 ### Types
 
-- `Template` - parsed template with Execute method
+- `Template` - parsed template with context and legacy execution methods
+- `ExecuteOptions` - optional custom client, execution limits, and OOB client
+- `ExecutionLimits` - response, request, redirect, and evidence caps
 - `Result` - execution result with Matched, Extracts, DynamicValues
 - `Matcher` - condition checker (word/regex/status/dsl)
 - `Extractor` - data extractor (regex/kval/json/dsl)

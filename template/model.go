@@ -1,9 +1,12 @@
 package template
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	stdhttp "net/http"
 
 	"gopkg.in/yaml.v3"
 
@@ -16,17 +19,14 @@ import (
 
 // ExecuteOptions holds optional execution context for template execution.
 type ExecuteOptions struct {
+	// Client 为可选自定义 HTTP 客户端，nil 时使用模板默认客户端。
+	Client *stdhttp.Client
+	// Limits 为可选资源限制，nil 时使用 DefaultExecutionLimits。
+	Limits *ExecutionLimits
 	// InteractshClient is an optional OOB client for interactsh URL generation
 	// and interaction tracking. When set, {{interactsh-url}} markers in
 	// template requests are replaced with real URLs.
 	InteractshClient *interactsh.Client
-}
-
-// ExecutionContext holds per-execution runtime state that needs to survive
-// across multiple request blocks within a single Execute call.
-type ExecutionContext struct {
-	// InteractshURLs tracks all interactsh URLs generated during this execution.
-	InteractshURLs []string
 }
 
 // Info holds template metadata.
@@ -85,12 +85,12 @@ type Template struct {
 	Flow      string            `yaml:"flow,omitempty"`
 	HTTP      []*Request        `yaml:"http,omitempty"`
 
-	randStr    string
-	compiled   bool
-	flowTree   *flowNode
-	respData   *http.ResponseData
-	allResp    map[int]*http.ResponseData
-	dynValues  map[string][]string
+	randStr   string
+	compiled  bool
+	flowTree  *flowNode
+	respData  *http.ResponseData
+	allResp   map[int]*http.ResponseData
+	dynValues map[string][]string
 }
 
 // Request represents a single http request block in a nuclei template.
@@ -112,8 +112,8 @@ type Request struct {
 	CookieReuse      bool `yaml:"cookie-reuse,omitempty"`
 
 	// Operators
-	MatchersCondition string            `yaml:"matchers-condition,omitempty"`
-	Matchers          []*matcher.Matcher `yaml:"matchers,omitempty"`
+	MatchersCondition string                 `yaml:"matchers-condition,omitempty"`
+	Matchers          []*matcher.Matcher     `yaml:"matchers,omitempty"`
 	Extractors        []*extractor.Extractor `yaml:"extractors,omitempty"`
 }
 
@@ -121,19 +121,19 @@ type Request struct {
 // Handles scalar string forms for Path and Raw fields.
 func (r *Request) UnmarshalYAML(value *yaml.Node) error {
 	type rawRequest struct {
-		Method           string                      `yaml:"method,omitempty"`
-		Path             interface{}                 `yaml:"path,omitempty"`
-		Headers          map[string]string           `yaml:"headers,omitempty"`
-		Body             string                      `yaml:"body,omitempty"`
-		Raw              interface{}                 `yaml:"raw,omitempty"`
-		SelfContained    bool                        `yaml:"self-contained,omitempty"`
-		HostRedirects    bool                        `yaml:"host-redirects,omitempty"`
-		MaxRedirects     int                         `yaml:"max-redirects,omitempty"`
-		StopAtFirstMatch bool                        `yaml:"stop-at-first-match,omitempty"`
-		CookieReuse      bool                        `yaml:"cookie-reuse,omitempty"`
-		MatchersCondition string                     `yaml:"matchers-condition,omitempty"`
-		Matchers         []*matcher.Matcher          `yaml:"matchers,omitempty"`
-		Extractors       []*extractor.Extractor      `yaml:"extractors,omitempty"`
+		Method            string                 `yaml:"method,omitempty"`
+		Path              interface{}            `yaml:"path,omitempty"`
+		Headers           map[string]string      `yaml:"headers,omitempty"`
+		Body              string                 `yaml:"body,omitempty"`
+		Raw               interface{}            `yaml:"raw,omitempty"`
+		SelfContained     bool                   `yaml:"self-contained,omitempty"`
+		HostRedirects     bool                   `yaml:"host-redirects,omitempty"`
+		MaxRedirects      int                    `yaml:"max-redirects,omitempty"`
+		StopAtFirstMatch  bool                   `yaml:"stop-at-first-match,omitempty"`
+		CookieReuse       bool                   `yaml:"cookie-reuse,omitempty"`
+		MatchersCondition string                 `yaml:"matchers-condition,omitempty"`
+		Matchers          []*matcher.Matcher     `yaml:"matchers,omitempty"`
+		Extractors        []*extractor.Extractor `yaml:"extractors,omitempty"`
 	}
 	var raw rawRequest
 	if err := value.Decode(&raw); err != nil {
@@ -257,38 +257,81 @@ func randString(n int) string {
 
 // Execute runs the template against a target URL.
 func (t *Template) Execute(targetURL string) (*Result, error) {
-	return t.ExecuteWithOptions(targetURL, nil)
+	return t.ExecuteContext(context.Background(), targetURL)
 }
 
-// ExecuteWithClient runs the template with an optional custom HTTP client.
-func (t *Template) ExecuteWithClient(targetURL string, _ interface{}) (*Result, error) {
-	return t.ExecuteWithOptions(targetURL, nil)
+// ExecuteContext runs the template with a cancellable context.
+func (t *Template) ExecuteContext(ctx context.Context, targetURL string) (*Result, error) {
+	return t.ExecuteWithOptionsContext(ctx, targetURL, nil)
+}
+
+// ExecuteWithClient runs the template with an optional *http.Client.
+// A nil client selects the template default; other client types return an error.
+func (t *Template) ExecuteWithClient(targetURL string, client interface{}) (*Result, error) {
+	return t.ExecuteWithClientContext(context.Background(), targetURL, client)
+}
+
+// ExecuteWithClientContext runs the template with a cancellable context and optional *http.Client.
+func (t *Template) ExecuteWithClientContext(ctx context.Context, targetURL string, client interface{}) (*Result, error) {
+	customClient, err := resolveCustomClient(client)
+	if err != nil {
+		return nil, err
+	}
+	return t.ExecuteWithOptionsContext(ctx, targetURL, &ExecuteOptions{Client: customClient})
 }
 
 // ExecuteWithOptions runs the template with optional execution options,
 // including an interactsh OOB client for blind vulnerability detection.
 func (t *Template) ExecuteWithOptions(targetURL string, opts *ExecuteOptions) (*Result, error) {
+	return t.ExecuteWithOptionsContext(context.Background(), targetURL, opts)
+}
+
+// ExecuteWithOptionsContext 使用可取消上下文和可选客户端、限制及 OOB 配置执行模板。
+func (t *Template) ExecuteWithOptionsContext(ctx context.Context, targetURL string, opts *ExecuteOptions) (*Result, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("nuclei-sdk: context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !t.compiled {
 		if err := t.Compile(); err != nil {
 			return nil, err
 		}
 	}
 
+	var options ExecuteOptions
+	if opts != nil {
+		options = *opts
+	}
+	limits := DefaultExecutionLimits()
+	if options.Limits != nil {
+		limits = *options.Limits
+		if err := limits.validate(); err != nil {
+			return nil, err
+		}
+	}
+	ec := newExecutionContext(ctx, nil, limits)
+	if options.Client != nil {
+		client, err := clientForExecution(options.Client, nil, limits, &ec.requests)
+		if err != nil {
+			return nil, err
+		}
+		ec.Client = client
+	}
+
 	targetURL = resolveTargetURL(targetURL)
 
 	// Prepare extra variables for interactsh
 	var extraVars map[string]string
-	var ec *ExecutionContext
 
-	if opts != nil && opts.InteractshClient != nil && opts.InteractshClient.IsInitialized() {
-		ec = &ExecutionContext{}
-
+	if options.InteractshClient != nil && options.InteractshClient.IsInitialized() {
 		// Check if any request uses interactsh markers
 		usesInteractsh := t.usesInteractshMarkers()
 
 		if usesInteractsh {
 			// Generate interactsh URL and set in vars
-			url, err := opts.InteractshClient.URL()
+			url, err := options.InteractshClient.URL()
 			if err == nil {
 				extraVars = map[string]string{
 					"interactsh-url": url,
@@ -307,10 +350,11 @@ func (t *Template) ExecuteWithOptions(targetURL string, opts *ExecuteOptions) (*
 			return nil, err
 		}
 		t.populateResultMeta(result)
+		t.limitEvidence(result, ec.Limits.MaxEvidenceBytes)
 
 		// Track with interactsh client if URLs were generated
-		if ec != nil && len(ec.InteractshURLs) > 0 && opts != nil && opts.InteractshClient != nil {
-			t.trackInteractsh(opts.InteractshClient, ec.InteractshURLs, targetURL, result)
+		if len(ec.InteractshURLs) > 0 && options.InteractshClient != nil {
+			t.trackInteractsh(options.InteractshClient, ec.InteractshURLs, targetURL, result)
 		}
 
 		return result, nil
@@ -321,15 +365,19 @@ func (t *Template) ExecuteWithOptions(targetURL string, opts *ExecuteOptions) (*
 	for _, req := range t.HTTP {
 		result, err := executeRequestBlock(req, targetURL, vars, ec)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrRequestLimitExceeded) {
+				return nil, err
+			}
 			continue
 		}
 		lastResult = result
 		if result.Matched {
 			t.populateResultMeta(result)
+			t.limitEvidence(result, ec.Limits.MaxEvidenceBytes)
 
 			// Track with interactsh client if URLs were generated
-			if ec != nil && len(ec.InteractshURLs) > 0 && opts != nil && opts.InteractshClient != nil {
-				t.trackInteractsh(opts.InteractshClient, ec.InteractshURLs, targetURL, result)
+			if len(ec.InteractshURLs) > 0 && options.InteractshClient != nil {
+				t.trackInteractsh(options.InteractshClient, ec.InteractshURLs, targetURL, result)
 			}
 
 			return result, nil
@@ -337,14 +385,14 @@ func (t *Template) ExecuteWithOptions(targetURL string, opts *ExecuteOptions) (*
 	}
 
 	// Even if no HTTP match, track for OOB-only templates (blind vulnerabilities)
-	if ec != nil && len(ec.InteractshURLs) > 0 && opts != nil && opts.InteractshClient != nil {
+	if len(ec.InteractshURLs) > 0 && options.InteractshClient != nil {
 		result := &Result{
 			Matched:      false,
 			TemplateID:   t.Id,
 			TemplateName: t.Info.Name,
 			Severity:     t.Info.Severity,
 		}
-		t.trackInteractsh(opts.InteractshClient, ec.InteractshURLs, targetURL, result)
+		t.trackInteractsh(options.InteractshClient, ec.InteractshURLs, targetURL, result)
 		return result, nil
 	}
 
@@ -352,6 +400,7 @@ func (t *Template) ExecuteWithOptions(targetURL string, opts *ExecuteOptions) (*
 	// the actual request/response (--debug-req/--debug-resp), even without a match.
 	if lastResult != nil {
 		t.populateResultMeta(lastResult)
+		t.limitEvidence(lastResult, ec.Limits.MaxEvidenceBytes)
 		return lastResult, nil
 	}
 
@@ -361,6 +410,13 @@ func (t *Template) ExecuteWithOptions(targetURL string, opts *ExecuteOptions) (*
 		TemplateName: t.Info.Name,
 		Severity:     t.Info.Severity,
 	}, nil
+}
+
+func (t *Template) limitEvidence(result *Result, maxBytes int64) {
+	if result == nil || maxBytes <= 0 || int64(len(result.Response)) <= maxBytes {
+		return
+	}
+	result.Response = truncateEvidence(result.Response, maxBytes)
 }
 
 // usesInteractshMarkers checks if any request in the template contains interactsh URL markers.
